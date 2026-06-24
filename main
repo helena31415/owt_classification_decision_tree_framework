@@ -1,0 +1,834 @@
+# ============================================================
+# CLASSIFICAÇÃO HIERÁRQUICA COM MAHALANOBIS ANGULAR NORMALIZADA
+# ENMAP + OLCI
+#
+# Critério novo:
+#   D²_pixel <= percentil(D²_train, P_LIMIAR)
+#
+# Ou seja:
+#   o pixel desce se for angularmente compatível com a
+#   dispersão interna dos próprios OWTs daquele nó.
+#
+# Pixel válido nunca vira inválido:
+#   se falhar, permanece no nó anterior mais genérico.
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+from matplotlib.colors import ListedColormap
+import rasterio
+import warnings
+import logging
+import matplotlib as mpl
+import matplotlib.font_manager as fm
+
+warnings.filterwarnings("ignore")
+logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
+
+fontes = {f.name for f in fm.fontManager.ttflist}
+if "Times New Roman" in fontes:
+    mpl.rcParams["font.family"] = "Times New Roman"
+elif "Liberation Serif" in fontes:
+    mpl.rcParams["font.family"] = "Liberation Serif"
+elif "DejaVu Serif" in fontes:
+    mpl.rcParams["font.family"] = "DejaVu Serif"
+else:
+    mpl.rcParams["font.family"] = "DejaVu Sans"
+
+# ============================================================
+# ARQUIVOS
+# ============================================================
+
+enmap_tif = "/content/enmap_62bands_georeferenced.tif"
+olci_tif  = "/content/olci_trimmed_georef.tif"
+
+owts_enmap_path = "/content/owts_enmap_new_new.xlsx"
+owts_olci_path  = "/content/owts_olci_NEW.xlsx"
+
+# ============================================================
+# PARÂMETROS DO TESTE
+# ============================================================
+
+P_LIMIAR = 95          # percentil do D² interno usado como limite
+REG_COV = 1e-4         # regularização da matriz de covariância
+FATOR_LIMIAR = 150   # >1 mais permissivo; <1 mais restritivo
+PISO_ANGULAR = 0.04    # usado em nós com 1 único OWT
+
+# ============================================================
+# CLASSES, CORES E GRUPOS
+# ============================================================
+
+classes_finais = {
+    1: "Bloom",
+    2: "Produtiva",
+    3: "Sedimentar Extremo",
+    4: "Sedimentar Alta",
+    5: "Azul Profundo",
+    6: "Sedimentar Baixa",
+    7: "Verde Moderada",
+    10: "Raiz",
+    11: "Alta Turbidez",
+    12: "Baixa Turbidez",
+    21: "Domínio Biológico",
+    22: "Domínio Sedimentar",
+    23: "Sedimentar vs Verde",
+}
+
+cores_classes = {
+    -1: "#000000",
+    10: "#BDBDBD",
+    11: "#FDB462",
+    12: "#80B1D3",
+    21: "#B3DE69",
+    22: "#FCCDE5",
+    23: "#BC80BD",
+    1: "#7FFF00",
+    2: "#228B22",
+    3: "#C00000",
+    4: "#FF8C42",
+    5: "#1E90FF",
+    6: "#B9C941",
+    7: "#43A047",
+}
+
+grupos = {
+    "RAIZ": [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+    "Alta Turbidez": [1, 3, 4, 7, 8, 9, 15, 16, 17, 19],
+    "Baixa Turbidez": [5, 6, 10, 11, 12, 13, 14, 18, 20, 21],
+    "Domínio Biológico": [3, 4, 9, 15, 17],
+    "Domínio Sedimentar": [1, 7, 8, 16, 19],
+    "Bloom": [9],
+    "Produtiva": [3, 4, 15, 17],
+    "Sedimentar Extremo": [7],
+    "Sedimentar Alta": [1, 8, 16, 19],
+    "Azul Profundo": [12, 18, 21],
+    "Sedimentar vs Verde": [5, 6, 10, 11, 13, 14, 20],
+    "Sedimentar Baixa": [6, 20],
+    "Verde Moderada": [5, 10, 11, 13, 14],
+}
+
+codigo_no = {
+    "RAIZ": 10,
+    "Alta Turbidez": 11,
+    "Baixa Turbidez": 12,
+    "Domínio Biológico": 21,
+    "Domínio Sedimentar": 22,
+    "Sedimentar vs Verde": 23,
+    "Bloom": 1,
+    "Produtiva": 2,
+    "Sedimentar Extremo": 3,
+    "Sedimentar Alta": 4,
+    "Azul Profundo": 5,
+    "Sedimentar Baixa": 6,
+    "Verde Moderada": 7,
+}
+
+profundidade_no = {
+    "RAIZ": 0,
+    "Alta Turbidez": 1,
+    "Baixa Turbidez": 1,
+    "Domínio Biológico": 2,
+    "Domínio Sedimentar": 2,
+    "Sedimentar vs Verde": 2,
+    "Bloom": 3,
+    "Produtiva": 3,
+    "Sedimentar Extremo": 3,
+    "Sedimentar Alta": 3,
+    "Azul Profundo": 2,
+    "Sedimentar Baixa": 3,
+    "Verde Moderada": 3,
+}
+
+# ============================================================
+# FUNÇÕES BÁSICAS
+# ============================================================
+
+def carregar_owts(path):
+    owts = pd.read_excel(path).set_index("OWT")
+    if 2 in owts.index:
+        owts = owts.drop(index=2)
+    owts.columns = owts.columns.astype(float)
+    return owts
+
+
+def carregar_tif(path):
+    with rasterio.open(path) as src:
+        data = src.read().astype(np.float32)
+        profile = src.profile.copy()
+        bounds = src.bounds
+        nodata = src.nodata
+        desc = src.descriptions
+        tags = src.tags()
+
+        if nodata is not None:
+            data[data == nodata] = np.nan
+
+    return data, profile, bounds, desc, tags
+
+
+def obter_wavelengths(data, desc, tags, owts):
+    n_bands = data.shape[0]
+
+    if "WAVELENGTHS" in tags:
+        try:
+            wl = np.array([float(x) for x in tags["WAVELENGTHS"].split(",")])
+            if len(wl) == n_bands:
+                return wl
+        except:
+            pass
+
+    wl_desc = []
+    for d in desc:
+        if d is None:
+            wl_desc.append(np.nan)
+        else:
+            txt = str(d).replace("nm", "").replace(",", ".")
+            nums = []
+            for item in txt.split():
+                try:
+                    nums.append(float(item))
+                except:
+                    pass
+            wl_desc.append(nums[0] if len(nums) > 0 else np.nan)
+
+    wl_desc = np.array(wl_desc)
+
+    if np.sum(np.isfinite(wl_desc)) == n_bands:
+        return wl_desc
+
+    wl_owt = owts.columns.astype(float).values
+
+    if len(wl_owt) == n_bands:
+        return wl_owt
+
+    raise ValueError(
+        f"Não consegui definir wavelengths. "
+        f"TIF tem {n_bands} bandas; OWT tem {len(wl_owt)} colunas."
+    )
+
+
+def nearest_idx(wl, alvo):
+    return int(np.argmin(np.abs(wl - alvo)))
+
+
+def sam_matrix(A, B):
+    A = A.astype(np.float64)
+    B = B.astype(np.float64)
+
+    A_norm = np.linalg.norm(A, axis=1, keepdims=True)
+    B_norm = np.linalg.norm(B, axis=1, keepdims=True)
+
+    A_norm[A_norm == 0] = np.nan
+    B_norm[B_norm == 0] = np.nan
+
+    A_u = A / A_norm
+    B_u = B / B_norm
+
+    cosang = np.dot(A_u, B_u.T)
+    cosang = np.clip(cosang, -1, 1)
+
+    return np.arccos(cosang)
+
+
+def preparar_owts_para_sensor(owts, wl_scene):
+    wl_owt = owts.columns.astype(float).values
+    idxs = [np.argmin(np.abs(wl_owt - w)) for w in wl_scene]
+
+    owt_resampled = owts.iloc[:, idxs].copy()
+    owt_resampled.columns = wl_scene
+
+    return owt_resampled
+
+
+# ============================================================
+# MODELO MAHALANOBIS ANGULAR NORMALIZADO POR NÓ
+# ============================================================
+
+def construir_modelos_mahalanobis_normalizado(owts_sensor):
+    modelos = {}
+
+    all_ids = list(owts_sensor.index)
+    X_all = owts_sensor.loc[all_ids].values.astype(float)
+
+    for nome, membros in grupos.items():
+
+        membros_validos = [m for m in membros if m in owts_sensor.index]
+        Xg = owts_sensor.loc[membros_validos].values.astype(float)
+        n = len(membros_validos)
+
+        if n >= 2:
+            A = sam_matrix(Xg, Xg)
+
+            F = A.copy()
+            mu = np.nanmean(F, axis=0)
+
+            cov = np.cov(F, rowvar=False)
+
+            if cov.ndim == 0:
+                cov = np.array([[cov]])
+
+            cov = cov + np.eye(cov.shape[0]) * REG_COV
+            cov_inv = np.linalg.pinv(cov)
+
+            diff_train = F - mu
+            d2_train = np.einsum("ij,jk,ik->i", diff_train, cov_inv, diff_train)
+
+            d2_lim = np.nanpercentile(d2_train, P_LIMIAR) * FATOR_LIMIAR
+
+            if not np.isfinite(d2_lim) or d2_lim <= 0:
+                d2_lim = np.nanmax(d2_train) * FATOR_LIMIAR
+
+            if not np.isfinite(d2_lim) or d2_lim <= 0:
+                d2_lim = 1.0
+
+            modelos[nome] = {
+                "tipo": "mahalanobis",
+                "membros": membros_validos,
+                "X": Xg,
+                "mu": mu,
+                "cov": cov,
+                "cov_inv": cov_inv,
+                "d2_train": d2_train,
+                "d2_lim": d2_lim,
+            }
+
+        else:
+            ang_all = sam_matrix(Xg, X_all).ravel()
+            ang_all = ang_all[np.isfinite(ang_all)]
+            ang_all = ang_all[ang_all > 1e-10]
+
+            theta_lim = max(PISO_ANGULAR, 0.45 * np.nanpercentile(ang_all, 25))
+            theta_lim = theta_lim * FATOR_LIMIAR
+
+            modelos[nome] = {
+                "tipo": "single",
+                "membros": membros_validos,
+                "X": Xg,
+                "theta_lim": theta_lim,
+                "d2_lim": 1.0,
+            }
+
+    return modelos
+
+
+def teste_mahalanobis_normalizado_pixels(X_pixels, modelo):
+
+    if modelo["tipo"] == "mahalanobis":
+
+        Fp = sam_matrix(X_pixels, modelo["X"])
+        diff = Fp - modelo["mu"]
+
+        d2 = np.einsum("ij,jk,ik->i", diff, modelo["cov_inv"], diff)
+        score = d2 / modelo["d2_lim"]
+
+        theta_min = np.nanmin(Fp, axis=1)
+        theta_mean = np.nanmean(Fp, axis=1)
+        theta_std = np.nanstd(Fp, axis=1)
+
+        passa = score <= 1.0
+
+    else:
+        Fp = sam_matrix(X_pixels, modelo["X"])
+
+        theta_min = Fp.ravel()
+        theta_mean = theta_min.copy()
+        theta_std = np.zeros_like(theta_min)
+
+        d2 = (theta_min / modelo["theta_lim"]) ** 2
+        score = d2.copy()
+
+        passa = theta_min <= modelo["theta_lim"]
+
+    compat = 1 - score
+    compat = np.clip(compat, -1, 1)
+
+    return passa, score, d2, theta_min, theta_mean, theta_std, compat
+
+
+# ============================================================
+# ÍNDICES DA CENA E LIMIARES ESPECTRAIS ADAPTADOS
+# ============================================================
+
+def calcular_indices_cena(data, wl):
+    idx560 = nearest_idx(wl, 560)
+    idx665 = nearest_idx(wl, 665)
+    idx709 = nearest_idx(wl, 709)
+    idx754 = nearest_idx(wl, 754)
+
+    idx_nir = np.where(wl >= wl[idx754])[0]
+
+    b560 = data[idx560]
+    b665 = data[idx665]
+    b709 = data[idx709]
+    b754 = data[idx754]
+
+    nir = np.nanmean(data[idx_nir], axis=0)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r560_r665 = b560 / b665
+        r709_r665 = b709 / b665
+        r754_r709 = b754 / b709
+
+    valid = (
+        np.isfinite(nir) &
+        np.isfinite(r560_r665) &
+        np.isfinite(r709_r665) &
+        np.isfinite(r754_r709) &
+        (b560 > 0) &
+        (b665 > 0) &
+        (b709 > 0) &
+        (b754 > 0)
+    )
+
+    bandas = {
+        "560": wl[idx560],
+        "665": wl[idx665],
+        "709": wl[idx709],
+        "754": wl[idx754],
+        "NIR_n": len(idx_nir),
+    }
+
+    return nir, r560_r665, r709_r665, r754_r709, valid, bandas
+
+
+def pctl(arr, mask, p):
+    vals = arr[mask]
+    vals = vals[np.isfinite(vals)]
+    if len(vals) == 0:
+        return np.nan
+    return np.nanpercentile(vals, p)
+
+
+# ============================================================
+# CLASSIFICADOR
+# ============================================================
+
+def classificar_mahalanobis_angular_normalizado(data, wl_scene, owts_original, nome_sensor):
+
+    print("\n" + "="*80)
+    print(f"CLASSIFICAÇÃO COM MAHALANOBIS ANGULAR NORMALIZADO — {nome_sensor}")
+    print("="*80)
+
+    owts_sensor = preparar_owts_para_sensor(owts_original, wl_scene)
+    modelos = construir_modelos_mahalanobis_normalizado(owts_sensor)
+
+    nir, r560_r665, r709_r665, r754_r709, valid, bandas = calcular_indices_cena(
+        data, wl_scene
+    )
+
+    B, H, W = data.shape
+    X = np.moveaxis(data, 0, -1).reshape(-1, B)
+
+    valid_flat = valid.ravel()
+
+    cls_flat = np.full(H * W, -1, dtype=np.int16)
+    node_flat = np.full(H * W, "NoData", dtype=object)
+    depth_flat = np.full(H * W, -1, dtype=np.int16)
+
+    score_flat = np.full(H * W, np.nan, dtype=np.float32)
+    d2_flat = np.full(H * W, np.nan, dtype=np.float32)
+    theta_min_flat = np.full(H * W, np.nan, dtype=np.float32)
+    theta_mean_flat = np.full(H * W, np.nan, dtype=np.float32)
+    theta_std_flat = np.full(H * W, np.nan, dtype=np.float32)
+    compat_flat = np.full(H * W, np.nan, dtype=np.float32)
+
+    # pixel válido começa na RAIZ
+    cls_flat[valid_flat] = codigo_no["RAIZ"]
+    node_flat[valid_flat] = "RAIZ"
+    depth_flat[valid_flat] = 0
+
+    # --------------------------------------------------------
+    # limiares espectrais adaptados à cena
+    # --------------------------------------------------------
+
+    lim = {}
+
+    lim["RAIZ / NIR p50"] = pctl(nir, valid, 50)
+
+    alta_mask = valid & (nir > lim["RAIZ / NIR p50"])
+    baixa_mask = valid & (nir <= lim["RAIZ / NIR p50"])
+
+    lim["Alta Turbidez / R709_R665 p50"] = pctl(r709_r665, alta_mask, 50)
+
+    bio_mask = alta_mask & (r709_r665 > lim["Alta Turbidez / R709_R665 p50"])
+    sed_mask = alta_mask & (r709_r665 <= lim["Alta Turbidez / R709_R665 p50"])
+
+    lim["Domínio Biológico / R754_R709 p80"] = pctl(r754_r709, bio_mask, 80)
+    lim["Domínio Sedimentar / R560_R665 p20"] = pctl(r560_r665, sed_mask, 20)
+
+    lim["Baixa Turbidez / R560_R665 p70"] = pctl(r560_r665, baixa_mask, 70)
+
+    azul_mask = baixa_mask & (r560_r665 > lim["Baixa Turbidez / R560_R665 p70"])
+    sedverde_mask = baixa_mask & (r560_r665 <= lim["Baixa Turbidez / R560_R665 p70"])
+
+    lim["Sedimentar vs Verde / R709_R665 p75"] = pctl(r709_r665, sedverde_mask, 75)
+
+    print("\nBandas usadas:")
+    for k, v in bandas.items():
+        print(f"{k}: {v}")
+
+    print("\nLimiares espectrais adaptados à cena:")
+    for k, v in lim.items():
+        print(f"{k:45s}: {v:.8f}")
+
+    print("\nModelos angulares:")
+    for nome, m in modelos.items():
+        if m["tipo"] == "mahalanobis":
+            print(
+                f"{nome:25s} | n={len(m['membros']):2d} | "
+                f"D2_lim={m['d2_lim']:.4f} | "
+                f"D2_train_max={np.nanmax(m['d2_train']):.4f}"
+            )
+        else:
+            print(
+                f"{nome:25s} | n= 1 | "
+                f"theta_lim={m['theta_lim']:.4f} rad"
+            )
+
+    # --------------------------------------------------------
+    # tenta descer
+    # --------------------------------------------------------
+
+    def tentar_descer(mask_2d, nome_destino):
+        mask_flat = mask_2d.ravel()
+        idx_abs = np.where(mask_flat & valid_flat)[0]
+
+        if len(idx_abs) == 0:
+            return
+
+        Xp = X[idx_abs].astype(float)
+        Xp[~np.isfinite(Xp)] = 0
+
+        passa, score, d2, tmin, tmean, tstd, compat = teste_mahalanobis_normalizado_pixels(
+            Xp,
+            modelos[nome_destino]
+        )
+
+        idx_passa = idx_abs[passa]
+
+        score_flat[idx_abs] = score
+        d2_flat[idx_abs] = d2
+        theta_min_flat[idx_abs] = tmin
+        theta_mean_flat[idx_abs] = tmean
+        theta_std_flat[idx_abs] = tstd
+        compat_flat[idx_abs] = compat
+
+        cls_flat[idx_passa] = codigo_no[nome_destino]
+        node_flat[idx_passa] = nome_destino
+        depth_flat[idx_passa] = profundidade_no[nome_destino]
+
+    # ========================================================
+    # PERCURSO DA ÁRVORE
+    # ========================================================
+
+    tentar_descer(alta_mask, "Alta Turbidez")
+    tentar_descer(baixa_mask, "Baixa Turbidez")
+
+    aceito_alta = node_flat.reshape(H, W) == "Alta Turbidez"
+    aceito_baixa = node_flat.reshape(H, W) == "Baixa Turbidez"
+
+    bio_cand = aceito_alta & (r709_r665 > lim["Alta Turbidez / R709_R665 p50"])
+    sed_cand = aceito_alta & (r709_r665 <= lim["Alta Turbidez / R709_R665 p50"])
+
+    tentar_descer(bio_cand, "Domínio Biológico")
+    tentar_descer(sed_cand, "Domínio Sedimentar")
+
+    aceito_bio = node_flat.reshape(H, W) == "Domínio Biológico"
+    aceito_sed = node_flat.reshape(H, W) == "Domínio Sedimentar"
+
+    bloom_cand = aceito_bio & (r754_r709 > lim["Domínio Biológico / R754_R709 p80"])
+    prod_cand = aceito_bio & (r754_r709 <= lim["Domínio Biológico / R754_R709 p80"])
+
+    tentar_descer(bloom_cand, "Bloom")
+    tentar_descer(prod_cand, "Produtiva")
+
+    sedext_cand = aceito_sed & (r560_r665 < lim["Domínio Sedimentar / R560_R665 p20"])
+    sedalta_cand = aceito_sed & (r560_r665 >= lim["Domínio Sedimentar / R560_R665 p20"])
+
+    tentar_descer(sedext_cand, "Sedimentar Extremo")
+    tentar_descer(sedalta_cand, "Sedimentar Alta")
+
+    azul_cand = aceito_baixa & (r560_r665 > lim["Baixa Turbidez / R560_R665 p70"])
+    sedverde_cand = aceito_baixa & (r560_r665 <= lim["Baixa Turbidez / R560_R665 p70"])
+
+    tentar_descer(azul_cand, "Azul Profundo")
+    tentar_descer(sedverde_cand, "Sedimentar vs Verde")
+
+    aceito_sedverde = node_flat.reshape(H, W) == "Sedimentar vs Verde"
+
+    sedbaixa_cand = aceito_sedverde & (r709_r665 > lim["Sedimentar vs Verde / R709_R665 p75"])
+    verde_cand = aceito_sedverde & (r709_r665 <= lim["Sedimentar vs Verde / R709_R665 p75"])
+
+    tentar_descer(sedbaixa_cand, "Sedimentar Baixa")
+    tentar_descer(verde_cand, "Verde Moderada")
+
+    # segurança final
+    cls_flat[valid_flat & (cls_flat == -1)] = codigo_no["RAIZ"]
+    node_flat[valid_flat & (node_flat == "NoData")] = "RAIZ"
+    depth_flat[valid_flat & (depth_flat < 0)] = 0
+
+    # mapas
+    cls = cls_flat.reshape(H, W)
+    node_name = node_flat.reshape(H, W)
+    depth = depth_flat.reshape(H, W)
+
+    score = score_flat.reshape(H, W)
+    d2 = d2_flat.reshape(H, W)
+    theta_min = theta_min_flat.reshape(H, W)
+    theta_mean = theta_mean_flat.reshape(H, W)
+    theta_std = theta_std_flat.reshape(H, W)
+    compat = compat_flat.reshape(H, W)
+
+    print("\nDistribuição por nó/classe final:")
+    total_valid = np.sum(valid)
+
+    for c in sorted([x for x in np.unique(cls) if x != -1]):
+        n = np.sum(cls == c)
+        pct = 100 * n / total_valid if total_valid > 0 else 0
+        print(f"{c:>3} | {classes_finais[c]:25s}: {n:8,} px ({pct:5.1f}%)")
+
+    prof_media = np.nanmean(depth[depth >= 0])
+    score_medio = np.nanmean(score[np.isfinite(score)])
+    compat_media = np.nanmean(compat[np.isfinite(compat)])
+
+    print(f"\nProfundidade média alcançada: {prof_media:.3f}")
+    print(f"Score angular médio:          {score_medio:.3f}")
+    print(f"Compatibilidade média:        {compat_media:.3f}")
+
+    return {
+        "cls": cls,
+        "node_name": node_name,
+        "depth": depth,
+        "score": score,
+        "d2": d2,
+        "theta_min": theta_min,
+        "theta_mean": theta_mean,
+        "theta_std": theta_std,
+        "compat": compat,
+        "valid": valid,
+        "limiares": lim,
+        "modelos": modelos,
+        "owts_sensor": owts_sensor,
+    }
+
+
+# ============================================================
+# PLOTAGEM
+# ============================================================
+
+def remap_for_plot(arr, code_order):
+    out = np.zeros(arr.shape, dtype=int)
+    for i, code in enumerate(code_order):
+        out[arr == code] = i
+    return out
+
+
+def plotar_resultados_mahalanobis_normalizado(resultado, bounds, nome_sensor, out_prefix):
+
+    cls = resultado["cls"]
+    depth = resultado["depth"]
+    score = resultado["score"]
+    compat = resultado["compat"]
+
+    code_order = [-1, 10, 11, 12, 21, 22, 23, 1, 2, 3, 4, 5, 6, 7]
+
+    cmap_cls = ListedColormap([cores_classes[c] for c in code_order])
+    cls_plot = remap_for_plot(cls, code_order)
+
+    extent = [bounds.left, bounds.right, bounds.bottom, bounds.top]
+
+    fig, axes = plt.subplots(1, 4, figsize=(23, 6))
+
+    im0 = axes[0].imshow(
+        cls_plot,
+        cmap=cmap_cls,
+        extent=extent,
+        origin="upper",
+        interpolation="nearest",
+        vmin=0,
+        vmax=len(code_order) - 1,
+    )
+    axes[0].set_title(f"{nome_sensor} — nó/classe final", fontweight="bold")
+
+    im1 = axes[1].imshow(
+        depth,
+        cmap="YlOrRd",
+        extent=extent,
+        origin="upper",
+        interpolation="nearest",
+        vmin=0,
+        vmax=3,
+    )
+    axes[1].set_title(f"{nome_sensor} — profundidade", fontweight="bold")
+
+    im2 = axes[2].imshow(
+        score,
+        cmap="magma_r",
+        extent=extent,
+        origin="upper",
+        interpolation="nearest",
+        vmin=0,
+        vmax=2,
+    )
+    axes[2].set_title(f"{nome_sensor} — score D²/D²lim", fontweight="bold")
+
+    im3 = axes[3].imshow(
+        compat,
+        cmap="viridis",
+        extent=extent,
+        origin="upper",
+        interpolation="nearest",
+        vmin=-1,
+        vmax=1,
+    )
+    axes[3].set_title(f"{nome_sensor} — compatibilidade", fontweight="bold")
+
+    for ax in axes:
+        ax.set_xlabel("Longitude / X")
+        ax.set_ylabel("Latitude / Y")
+        ax.grid(True, linestyle="--", alpha=0.35)
+
+    patches = []
+    for c in code_order:
+        label = "Inválido" if c == -1 else f"{c}. {classes_finais[c]}"
+        patches.append(mpatches.Patch(color=cores_classes[c], label=label))
+
+    axes[0].legend(
+        handles=patches,
+        loc="center left",
+        bbox_to_anchor=(1.02, 0.5),
+        fontsize=8,
+        title="Nós/classes",
+    )
+
+    plt.colorbar(im1, ax=axes[1], fraction=0.046, pad=0.04, label="Profundidade")
+    plt.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04, label="Score")
+    plt.colorbar(im3, ax=axes[3], fraction=0.046, pad=0.04, label="Compatibilidade")
+
+    plt.tight_layout()
+    plt.savefig(
+        f"/content/{out_prefix}_mahalanobis_angular_normalizado.png",
+        dpi=300,
+        bbox_inches="tight",
+    )
+    plt.show()
+
+    print(f"Figura salva: /content/{out_prefix}_mahalanobis_angular_normalizado.png")
+
+
+def salvar_resultados_mahalanobis_normalizado(resultado, profile, out_prefix):
+
+    profile_int = profile.copy()
+    profile_int.update(count=1, dtype=rasterio.int16, nodata=-1)
+
+    with rasterio.open(f"/content/{out_prefix}_classe_mahalanobis_angular_normalizado.tif", "w", **profile_int) as dst:
+        dst.write(resultado["cls"].astype(np.int16), 1)
+
+    with rasterio.open(f"/content/{out_prefix}_profundidade_mahalanobis_angular_normalizado.tif", "w", **profile_int) as dst:
+        dst.write(resultado["depth"].astype(np.int16), 1)
+
+    profile_float = profile.copy()
+    profile_float.update(count=1, dtype=rasterio.float32, nodata=np.nan)
+
+    with rasterio.open(f"/content/{out_prefix}_score_mahalanobis_angular_normalizado.tif", "w", **profile_float) as dst:
+        dst.write(resultado["score"].astype(np.float32), 1)
+
+    with rasterio.open(f"/content/{out_prefix}_compat_mahalanobis_angular_normalizado.tif", "w", **profile_float) as dst:
+        dst.write(resultado["compat"].astype(np.float32), 1)
+
+    with rasterio.open(f"/content/{out_prefix}_theta_mean_mahalanobis_angular_normalizado.tif", "w", **profile_float) as dst:
+        dst.write(resultado["theta_mean"].astype(np.float32), 1)
+
+    print(f"GeoTIFFs salvos com prefixo: /content/{out_prefix}_")
+
+
+# ============================================================
+# RODAR ENMAP
+# ============================================================
+
+owts_enmap = carregar_owts(owts_enmap_path)
+enmap_data, enmap_profile, enmap_bounds, enmap_desc, enmap_tags = carregar_tif(enmap_tif)
+wl_enmap = obter_wavelengths(enmap_data, enmap_desc, enmap_tags, owts_enmap)
+
+res_enmap_norm = classificar_mahalanobis_angular_normalizado(
+    enmap_data,
+    wl_enmap,
+    owts_enmap,
+    "EnMAP"
+)
+
+plotar_resultados_mahalanobis_normalizado(
+    res_enmap_norm,
+    enmap_bounds,
+    "EnMAP",
+    "enmap"
+)
+
+salvar_resultados_mahalanobis_normalizado(
+    res_enmap_norm,
+    enmap_profile,
+    "enmap"
+)
+
+# ============================================================
+# RODAR OLCI
+# ============================================================
+
+owts_olci = carregar_owts(owts_olci_path)
+olci_data, olci_profile, olci_bounds, olci_desc, olci_tags = carregar_tif(olci_tif)
+wl_olci = obter_wavelengths(olci_data, olci_desc, olci_tags, owts_olci)
+
+res_olci_norm = classificar_mahalanobis_angular_normalizado(
+    olci_data,
+    wl_olci,
+    owts_olci,
+    "OLCI"
+)
+
+plotar_resultados_mahalanobis_normalizado(
+    res_olci_norm,
+    olci_bounds,
+    "OLCI",
+    "olci"
+)
+
+salvar_resultados_mahalanobis_normalizado(
+    res_olci_norm,
+    olci_profile,
+    "olci"
+)
+
+# ============================================================
+# COMPARAÇÃO ENMAP × OLCI
+# ============================================================
+
+valid_compare = (
+    (res_enmap_norm["depth"] >= 0) &
+    (res_olci_norm["depth"] >= 0)
+)
+
+prof_enmap = np.nanmean(res_enmap_norm["depth"][valid_compare])
+prof_olci = np.nanmean(res_olci_norm["depth"][valid_compare])
+
+score_enmap = np.nanmean(res_enmap_norm["score"][valid_compare])
+score_olci = np.nanmean(res_olci_norm["score"][valid_compare])
+
+compat_enmap = np.nanmean(res_enmap_norm["compat"][valid_compare])
+compat_olci = np.nanmean(res_olci_norm["compat"][valid_compare])
+
+print("\n" + "="*80)
+print("COMPARAÇÃO FINAL — MAHALANOBIS ANGULAR NORMALIZADA")
+print("="*80)
+print(f"Profundidade média EnMAP: {prof_enmap:.3f}")
+print(f"Profundidade média OLCI:  {prof_olci:.3f}")
+print(f"Diferença EnMAP - OLCI:   {prof_enmap - prof_olci:.3f}")
+print()
+print(f"Score médio EnMAP:        {score_enmap:.3f}")
+print(f"Score médio OLCI:         {score_olci:.3f}")
+print(f"Diferença EnMAP - OLCI:   {score_enmap - score_olci:.3f}")
+print()
+print(f"Compatibilidade EnMAP:    {compat_enmap:.3f}")
+print(f"Compatibilidade OLCI:     {compat_olci:.3f}")
+print(f"Diferença EnMAP - OLCI:   {compat_enmap - compat_olci:.3f}")
